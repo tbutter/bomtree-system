@@ -203,8 +203,60 @@ func (e *Evaluator) recordRepo(rr repo.ResolvedRepo) {
 	e.reposUsed[key] = rr
 }
 
-func (e *Evaluator) matchOverride(repoURL, pkg, reqVersion, resolvedVersion string, aliases map[string]string) (OverrideRule, bool) {
-	for _, rule := range e.Overrides {
+type overrideState struct {
+	visited     map[string]bool
+	selfApplied map[int]bool
+}
+
+func featureModsEqual(a, b []ref.FeatureMod) bool {
+	ma := make(map[string]bool, len(a))
+	for _, m := range a {
+		ma[m.Name] = m.Enabled
+	}
+	mb := make(map[string]bool, len(b))
+	for _, m := range b {
+		mb[m.Name] = m.Enabled
+	}
+	if len(ma) != len(mb) {
+		return false
+	}
+	for k, v := range ma {
+		if bv, ok := mb[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func formatFeatureMods(mods []ref.FeatureMod) string {
+	if len(mods) == 0 {
+		return ""
+	}
+	m := make(map[string]bool, len(mods))
+	for _, mod := range mods {
+		m[mod.Name] = mod.Enabled
+	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
+		if m[k] {
+			parts = append(parts, k)
+		} else {
+			parts = append(parts, "-"+k)
+		}
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func (e *Evaluator) matchOverride(repoURL, pkg, reqVersion, resolvedVersion string, aliases map[string]string, selfApplied map[int]bool) (int, OverrideRule, bool) {
+	for idx, rule := range e.Overrides {
+		if selfApplied[idx] {
+			continue
+		}
 		tr, err := ref.Parse(rule.Target)
 		if err != nil {
 			continue
@@ -217,21 +269,21 @@ func (e *Evaluator) matchOverride(repoURL, pkg, reqVersion, resolvedVersion stri
 			continue
 		}
 		if tr.Version == "" {
-			return rule, true
+			return idx, rule, true
 		}
 		if reqVersion != "" && tr.Version == reqVersion {
-			return rule, true
+			return idx, rule, true
 		}
 		if resolvedVersion != "" && tr.Version == resolvedVersion {
-			return rule, true
+			return idx, rule, true
 		}
 		if resolvedVersion != "" && aliases != nil {
 			if mapped, ok := aliases[tr.Version]; ok && mapped == resolvedVersion {
-				return rule, true
+				return idx, rule, true
 			}
 		}
 	}
-	return OverrideRule{}, false
+	return -1, OverrideRule{}, false
 }
 
 func (e *Evaluator) resolveTargetWithOutput(
@@ -244,11 +296,15 @@ func (e *Evaluator) resolveTargetWithOutput(
 	host Platform,
 	target Platform,
 	forceSource bool,
-	overrideChain map[string]bool,
+	state *overrideState,
 ) (string, string, error) {
+	var selfApplied map[int]bool
+	if state != nil {
+		selfApplied = state.selfApplied
+	}
 	// Check override matching against requested (repo, pkg, reqVersion) before loading.
-	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, "", nil); ok {
-		return e.applyOverride(ctx, rule, rr, pkg, reqVersion, reqOutput, host, target, forceSource, overrideChain)
+	if ruleIdx, rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, "", nil, selfApplied); ok {
+		return e.applyOverride(ctx, ruleIdx, rule, rr, pkg, reqVersion, featureMods, reqOutput, host, target, forceSource, state)
 	}
 
 	filePath, err := ref.PackageToFilePath(pkg)
@@ -265,8 +321,8 @@ func (e *Evaluator) resolveTargetWithOutput(
 	}
 
 	// Check override again now that concrete version and aliases are known.
-	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, def.Version, def.Aliases); ok {
-		return e.applyOverride(ctx, rule, rr, pkg, def.Version, reqOutput, host, target, forceSource, overrideChain)
+	if ruleIdx, rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, def.Version, def.Aliases, selfApplied); ok {
+		return e.applyOverride(ctx, ruleIdx, rule, rr, pkg, def.Version, featureMods, reqOutput, host, target, forceSource, state)
 	}
 
 	effectiveKind := def.Kind
@@ -432,25 +488,30 @@ func (e *Evaluator) resolveTargetWithOutput(
 
 func (e *Evaluator) applyOverride(
 	ctx context.Context,
+	ruleIdx int,
 	rule OverrideRule,
 	origRepo repo.ResolvedRepo,
-	origPkg, origVersion, reqOutput string,
+	origPkg, origVersion string,
+	origFeatures []ref.FeatureMod,
+	reqOutput string,
 	host, target Platform,
 	forceSource bool,
-	overrideChain map[string]bool,
+	state *overrideState,
 ) (string, string, error) {
-	if overrideChain == nil {
-		overrideChain = make(map[string]bool)
+	if state == nil {
+		state = &overrideState{
+			visited:     make(map[string]bool),
+			selfApplied: make(map[int]bool),
+		}
 	}
 	origKey := origRepo.URL + "#" + origPkg
 	if origVersion != "" {
 		origKey += ":" + origVersion
 	}
-	if overrideChain[origKey] {
+	origKey += formatFeatureMods(origFeatures)
+	if state.visited[origKey] {
 		return "", "", fmt.Errorf("override loop detected involving %q (rule %q -> %q)", origKey, rule.Target, rule.Replacement)
 	}
-	overrideChain[origKey] = true
-	defer delete(overrideChain, origKey)
 
 	repRef, err := ref.Parse(rule.Replacement)
 	if err != nil {
@@ -464,11 +525,38 @@ func (e *Evaluator) applyOverride(
 	if repRef.Output != "" {
 		effectiveOut = repRef.Output
 	}
-	nodeID, resolvedOut, err := e.resolveTargetWithOutput(ctx, repRepo, repRef.Package, repRef.Version, repRef.Features, effectiveOut, host, target, forceSource, overrideChain)
+
+	samePkg := repRepo.URL == origRepo.URL && repRef.Package == origPkg
+	if tr, parseErr := ref.Parse(rule.Target); parseErr == nil {
+		ruleIsIdentity := samePkg &&
+			tr.Rev == repRef.Rev &&
+			tr.CommitPrefix == repRef.CommitPrefix &&
+			tr.Version == repRef.Version &&
+			featureModsEqual(tr.Features, repRef.Features) &&
+			tr.Output == repRef.Output
+		if ruleIsIdentity {
+			return "", "", fmt.Errorf("override loop detected involving %q (rule %q -> %q)", origKey, rule.Target, rule.Replacement)
+		}
+	}
+
+	changed := !samePkg ||
+		repRepo.CommitSHA != origRepo.CommitSHA ||
+		(repRef.Version != "" && repRef.Version != origVersion) ||
+		!featureModsEqual(repRef.Features, origFeatures) ||
+		effectiveOut != reqOutput
+
+	state.visited[origKey] = true
+	defer delete(state.visited, origKey)
+	if samePkg {
+		state.selfApplied[ruleIdx] = true
+		defer delete(state.selfApplied, ruleIdx)
+	}
+
+	nodeID, resolvedOut, err := e.resolveTargetWithOutput(ctx, repRepo, repRef.Package, repRef.Version, repRef.Features, effectiveOut, host, target, forceSource, state)
 	if err != nil {
 		return "", "", err
 	}
-	if node, ok := e.resolved[nodeID]; ok && node.OverriddenFrom == "" {
+	if node, ok := e.resolved[nodeID]; ok && node.OverriddenFrom == "" && changed {
 		from := fmt.Sprintf("%s@%s#%s", origRepo.URL, origRepo.CommitSHA, origPkg)
 		if origVersion != "" {
 			from += ":" + origVersion

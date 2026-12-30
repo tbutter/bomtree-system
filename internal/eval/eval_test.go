@@ -367,6 +367,107 @@ func TestOverrideAcrossRepos(t *testing.T) {
 	}
 }
 
+func TestEvalSelfPackageOverride(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"REPO.bt": `repo_meta(name = "bomtree", schema_version = 1, platforms = ["x86_64"])`,
+		"pkgs/m/mesa/BUILD.bt": `
+package(
+    name = "mesa",
+    version = "2.0",
+    default = True,
+    kind = "binary",
+    src = source_spec(handler = "https_tarball", url = "https://example.com/mesa-2.0.tar.gz", hash = "sha256:0000000000000001"),
+    features = {"llvm": feature(default = True)},
+    license = "MIT",
+)
+package(
+    name = "mesa",
+    version = "1.0",
+    kind = "binary",
+    src = source_spec(handler = "https_tarball", url = "https://example.com/mesa-1.0.tar.gz", hash = "sha256:0000000000000002"),
+    features = {"llvm": feature(default = True)},
+    license = "MIT",
+)
+`,
+		"pkgs/a/app/BUILD.bt": `
+package(
+    name = "app",
+    version = "1.0",
+    kind = "binary",
+    src = source_spec(handler = "https_tarball", url = "https://example.com/app-1.0.tar.gz", hash = "sha256:0000000000000003"),
+    runtime_deps = ["//pkgs/m/mesa"],
+    license = "MIT",
+)
+`,
+	}
+	repoDir, _ := commitRepo(t, files, "v0.1.0")
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": repoDir})
+	host, _ := ParseArch("x86_64")
+
+	// 1. Same-package feature override works transitively and when replacement ref is requested directly.
+	newEval := func(ov []OverrideRule) *Evaluator {
+		e := NewEvaluator(mgr, host, host, ov, nil)
+		e.DefaultRevs = map[string]string{"bomtree": "v0.1.0"}
+		return e
+	}
+	featOv := []OverrideRule{
+		{Target: "bomtree#mesa", Replacement: "bomtree#mesa[-llvm]"},
+	}
+	eFeat := newEval(featOv)
+	gFeat, err := eFeat.EvalRefs(ctx, []string{"bomtree@v0.1.0#app:1.0"})
+	if err != nil {
+		t.Fatalf("self-package feature override failed: %v", err)
+	}
+	appNode := gFeat.Nodes[gFeat.Roots[0]]
+	if len(appNode.RuntimeDeps) != 1 {
+		t.Fatalf("expected 1 runtime_dep on app, got %v", appNode.RuntimeDeps)
+	}
+	mesaNode := gFeat.Nodes[appNode.RuntimeDeps[0]]
+	if mesaNode.Features["llvm"] {
+		t.Fatalf("expected mesa feature llvm=false, got %v", mesaNode.Features)
+	}
+	if mesaNode.OverriddenFrom == "" {
+		t.Fatal("expected OverriddenFrom to be recorded on overridden mesa node")
+	}
+
+	eFeatDirect := newEval(featOv)
+	gDirect, err := eFeatDirect.EvalRefs(ctx, []string{"bomtree@v0.1.0#mesa[-llvm]"})
+	if err != nil {
+		t.Fatalf("direct eval of overridden mesa[-llvm] failed: %v", err)
+	}
+	directMesa := gDirect.Nodes[gDirect.Roots[0]]
+	if directMesa.Features["llvm"] {
+		t.Fatalf("expected direct mesa[-llvm] to have llvm=false, got %v", directMesa.Features)
+	}
+	if directMesa.OverriddenFrom != "" {
+		t.Fatalf("expected unchanged direct mesa[-llvm] to leave OverriddenFrom empty, got %q", directMesa.OverriddenFrom)
+	}
+
+	// 2. Same-package version pin override works.
+	verOv := []OverrideRule{
+		{Target: "bomtree#mesa", Replacement: "bomtree#mesa:1.0"},
+	}
+	eVer := newEval(verOv)
+	gVer, err := eVer.EvalRefs(ctx, []string{"bomtree@v0.1.0#app:1.0"})
+	if err != nil {
+		t.Fatalf("self-package version pin override failed: %v", err)
+	}
+	verMesa := gVer.Nodes[gVer.Nodes[gVer.Roots[0]].RuntimeDeps[0]]
+	if verMesa.Version != "1.0" {
+		t.Fatalf("expected pinned mesa version 1.0, got %s", verMesa.Version)
+	}
+
+	// 3. Identity self-loop still fails.
+	idOv := []OverrideRule{
+		{Target: "bomtree#mesa", Replacement: "bomtree#mesa"},
+	}
+	eID := newEval(idOv)
+	if _, err := eID.EvalRefs(ctx, []string{"bomtree@v0.1.0#app:1.0"}); err == nil || !strings.Contains(err.Error(), "override loop") {
+		t.Fatalf("expected override loop error for identity self-override, got: %v", err)
+	}
+}
+
 func TestEvalWorkspaceSource(t *testing.T) {
 	src := []byte(`
 repos = {
